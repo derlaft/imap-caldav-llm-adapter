@@ -132,7 +132,7 @@ def fetch_unread_ids(conn: imaplib.IMAP4_SSL) -> list[bytes]:
 
 
 def fetch_message(conn: imaplib.IMAP4_SSL, msg_id: bytes) -> Message:
-    status, data = conn.fetch(msg_id, "(RFC822)")
+    status, data = conn.fetch(msg_id, "(BODY.PEEK[])")
     if status != "OK":
         raise RuntimeError(f"FETCH failed for id {msg_id}: {status}")
     raw = data[0][1]
@@ -207,28 +207,40 @@ def _caldav_calendar(cfg: Config) -> caldav.Calendar:
     return calendars[0]
 
 
-def ensure_caldav_event(cfg: Config, ics_data: bytes) -> None:
-    """Ensure the event in *ics_data* exists on the CalDAV server."""
-    cal = Calendar.from_ical(ics_data)
-    uid = None
-    summary = None
+def _vevent_to_ics(vevent, cal: Calendar) -> str:
+    """Wrap a single VEVENT component in a VCALENDAR shell, preserving VTIMEZONE."""
+    wrapper = Calendar()
+    for key, value in cal.items():
+        wrapper[key] = value
     for component in cal.walk():
-        if component.name == "VEVENT":
-            uid = str(component.get("UID", ""))
-            summary = str(component.get("SUMMARY", ""))
-            break
+        if component.name == "VTIMEZONE":
+            wrapper.add_component(component)
+    wrapper.add_component(vevent)
+    return wrapper.to_ical().decode()
 
-    if not uid:
-        raise ValueError("ICS data contains no VEVENT with a UID")
+
+def ensure_caldav_event(cfg: Config, ics_data: bytes) -> None:
+    """Ensure every VEVENT in *ics_data* exists on the CalDAV server as its own object."""
+    cal = Calendar.from_ical(ics_data)
+    vevents = [c for c in cal.walk() if c.name == "VEVENT"]
+
+    if not vevents:
+        raise ValueError("ICS data contains no VEVENT")
 
     calendar = _caldav_calendar(cfg)
 
-    try:
-        calendar.event_by_uid(uid)
-        log.info("Event already present on CalDAV server: uid=%s summary=%r", uid, summary)
-    except caldav_error.NotFoundError:
-        calendar.add_event(ics_data.decode())
-        log.info("Added event to CalDAV server: uid=%s summary=%r", uid, summary)
+    for vevent in vevents:
+        uid = str(vevent.get("UID", ""))
+        summary = str(vevent.get("SUMMARY", ""))
+        if not uid:
+            log.warning("Skipping VEVENT with no UID (summary=%r)", summary)
+            continue
+        try:
+            calendar.event_by_uid(uid)
+            log.info("Event already present on CalDAV server: uid=%s summary=%r", uid, summary)
+        except caldav_error.NotFoundError:
+            calendar.add_event(_vevent_to_ics(vevent, cal))
+            log.info("Added event to CalDAV server: uid=%s summary=%r", uid, summary)
 
 
 # ---------------------------------------------------------------------------
