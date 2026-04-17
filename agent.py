@@ -9,15 +9,20 @@ the pipeline) or False to pass to the next handler.  The final fallback is the
 generic LLM action.
 
 Current handlers (in order):
-  1. ICS handler  – syncs calendar invites to a CalDAV server
-  2. LLM fallback – summarises / classifies via OpenAI
+  1. ICS handler        – syncs calendar invites to a CalDAV server
+  2. Text event handler – extracts events from plain-text emails via LLM tool calling
+  3. LLM fallback       – summarises / classifies via OpenAI
 """
 
 import imaplib
 import email
+import json
 import os
 import logging
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from email.message import Message
 from typing import Callable
 from urllib.parse import urlparse
@@ -26,7 +31,7 @@ import socks
 
 import caldav
 from caldav import error as caldav_error
-from icalendar import Calendar
+from icalendar import Calendar, Event
 from openai import OpenAI
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -52,6 +57,7 @@ class Config:
     caldav_user: str | None
     caldav_pass: str | None
     caldav_calendar: str | None  # calendar display-name; None → use first one
+    home_timezone: str           # IANA tz name used when the email doesn't specify one
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -68,6 +74,7 @@ class Config:
             caldav_user=os.environ.get("CALDAV_USER"),
             caldav_pass=os.environ.get("CALDAV_PASS"),
             caldav_calendar=os.environ.get("CALDAV_CALENDAR"),
+            home_timezone=os.environ.get("HOME_TIMEZONE", "Europe/Berlin"),
         )
 
 
@@ -219,6 +226,37 @@ def _vevent_to_ics(vevent, cal: Calendar) -> str:
     return wrapper.to_ical().decode()
 
 
+def _add_caldav_event(cfg: Config, summary: str,
+                      start: str, start_timezone: str,
+                      end: str, end_timezone: str,
+                      location: str = "", description: str = "") -> None:
+    """Build a VCALENDAR from structured fields and add it to CalDAV.
+
+    *start* and *end* are naive local-time strings (no offset).
+    *start_timezone* / *end_timezone* are IANA names (e.g. 'Europe/Berlin').
+    The times are stored as-is in their respective timezones — no conversion.
+    """
+    cal = Calendar()
+    cal.add("prodid", "-//calendar-sync//EN")
+    cal.add("version", "2.0")
+
+    vevent = Event()
+    vevent.add("uid", str(uuid.uuid4()))
+    vevent.add("dtstamp", datetime.now(tz=timezone.utc))
+    vevent.add("summary", summary)
+    vevent.add("dtstart", datetime.fromisoformat(start).replace(tzinfo=ZoneInfo(start_timezone)))
+    vevent.add("dtend", datetime.fromisoformat(end).replace(tzinfo=ZoneInfo(end_timezone)))
+    if location:
+        vevent.add("location", location)
+    if description:
+        vevent.add("description", description)
+
+    cal.add_component(vevent)
+    calendar = _caldav_calendar(cfg)
+    calendar.add_event(cal.to_ical().decode())
+    log.info("Created calendar event: summary=%r start=%s [%s]", summary, start, start_timezone)
+
+
 def ensure_caldav_event(cfg: Config, ics_data: bytes) -> None:
     """Ensure every VEVENT in *ics_data* exists on the CalDAV server as its own object."""
     cal = Calendar.from_ical(ics_data)
@@ -261,6 +299,136 @@ def handle_ics(cfg: Config, _client: OpenAI, msg: Message) -> bool:
     return True
 
 
+_CREATE_EVENT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "create_calendar_event",
+        "description": (
+            "Create a calendar event from information found in the email. "
+            "Call this when the email describes a specific schedulable event such as "
+            "a flight, hotel booking, appointment, meeting, or reservation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Short title for the event (e.g. 'Flight LH123 FRA→JFK')",
+                },
+                "start": {
+                    "type": "string",
+                    "description": (
+                        "Start date/time exactly as written in the email, "
+                        "in ISO 8601 local time with NO timezone offset "
+                        "(e.g. '2026-05-01T14:30:00'). Never convert the time."
+                    ),
+                },
+                "start_timezone": {
+                    "type": "string",
+                    "description": (
+                        "IANA timezone name for the start time "
+                        "(e.g. 'Europe/Berlin', 'Asia/Yerevan'). "
+                        "For flights use the departure city's timezone. "
+                        "Use the home timezone when the email gives no location."
+                    ),
+                },
+                "end": {
+                    "type": "string",
+                    "description": (
+                        "End date/time exactly as written in the email, "
+                        "in ISO 8601 local time with NO timezone offset. "
+                        "Never convert the time."
+                    ),
+                },
+                "end_timezone": {
+                    "type": "string",
+                    "description": (
+                        "IANA timezone name for the end time. "
+                        "For flights use the arrival city's timezone, "
+                        "which will differ from start_timezone. "
+                        "For non-travel events use the same value as start_timezone."
+                    ),
+                },
+                "location": {
+                    "type": "string",
+                    "description": "Location of the event (address, airport, venue, etc.)",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Additional details from the email (confirmation number, notes, etc.)",
+                },
+            },
+            "required": ["summary", "start", "start_timezone", "end", "end_timezone"],
+        },
+    },
+}
+
+
+def handle_text_event(cfg: Config, client: OpenAI, msg: Message) -> bool:
+    """Extract a calendar event from a plain-text email using LLM tool calling.
+
+    Offers the model a single 'create_calendar_event' tool.  If the model
+    decides the email describes a schedulable event it calls the tool and we
+    create the CalDAV entry.  If it does not call the tool this handler returns
+    False so the fallback can run.
+    """
+    subject = msg.get("Subject", "(no subject)")
+    sender = msg.get("From", "(unknown sender)")
+    body = extract_text(msg)
+
+    response = client.chat.completions.create(
+        model=cfg.openai_model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are an assistant that creates calendar events from emails. "
+                    "If the email describes a specific schedulable event (flight, hotel, "
+                    "appointment, meeting, reservation, etc.) call create_calendar_event. "
+                    f"The user's home timezone is {cfg.home_timezone!r} — use it whenever "
+                    "the email gives no location or timezone hint. "
+                    "IMPORTANT: copy times EXACTLY as they appear in the email. "
+                    "NEVER convert or adjust times between timezones — that is handled "
+                    "separately. Always use IANA timezone names (e.g. 'Europe/Berlin'), "
+                    "never numeric offsets. "
+                    "For flights: start_timezone is the departure city's timezone, "
+                    "end_timezone is the arrival city's timezone. "
+                    "For hotel bookings: if check-in or check-out is given as a time range "
+                    "(e.g. 'check-in from 14:00', 'check-out by 12:00', 'check-in 14:00–20:00'), "
+                    "use the EARLIEST possible check-in time and the LATEST possible check-out time. "
+                    "If the email does not describe a specific schedulable event, do not call the tool."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"From: {sender}\nSubject: {subject}\n\n{body.strip()}",
+            },
+        ],
+        tools=[_CREATE_EVENT_TOOL],
+        tool_choice="auto",
+    )
+
+    choice = response.choices[0]
+    if choice.finish_reason != "tool_calls" or not choice.message.tool_calls:
+        return False
+
+    for tool_call in choice.message.tool_calls:
+        if tool_call.function.name == "create_calendar_event":
+            args = json.loads(tool_call.function.arguments)
+            _add_caldav_event(
+                cfg,
+                summary=args["summary"],
+                start=args["start"],
+                start_timezone=args.get("start_timezone") or cfg.home_timezone,
+                end=args["end"],
+                end_timezone=args.get("end_timezone") or cfg.home_timezone,
+                location=args.get("location", ""),
+                description=args.get("description", ""),
+            )
+
+    return True
+
+
 def handle_llm_fallback(cfg: Config, client: OpenAI, msg: Message) -> bool:
     """Generic fallback: send the email to the LLM for summarisation/classification."""
     subject = msg.get("Subject", "(no subject)")
@@ -289,6 +457,7 @@ def handle_llm_fallback(cfg: Config, client: OpenAI, msg: Message) -> bool:
 
 HANDLERS: list[Handler] = [
     handle_ics,
+    handle_text_event,
     handle_llm_fallback,
 ]
 
