@@ -1,0 +1,9 @@
+{
+  "sandbox": {
+    "network": {
+      "allowedDomains": [
+        "mail.murcho.org"
+      ]
+    }
+  }
+}

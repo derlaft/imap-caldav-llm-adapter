@@ -1,6 +1,16 @@
 """
-Email agent: reads unread emails via IMAP, runs an LLM action on each,
-and marks them as read on success.
+Email agent: reads unread emails via IMAP, routes each through a handler
+pipeline, and marks successfully processed messages as read.
+
+Handler pipeline
+----------------
+Each handler inspects the message and returns True if it handled it (stopping
+the pipeline) or False to pass to the next handler.  The final fallback is the
+generic LLM action.
+
+Current handlers (in order):
+  1. ICS handler  – syncs calendar invites to a CalDAV server
+  2. LLM fallback – summarises / classifies via OpenAI
 """
 
 import imaplib
@@ -9,7 +19,14 @@ import os
 import logging
 from dataclasses import dataclass
 from email.message import Message
+from typing import Callable
+from urllib.parse import urlparse
 
+import socks
+
+import caldav
+from caldav import error as caldav_error
+from icalendar import Calendar
 from openai import OpenAI
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -29,6 +46,12 @@ class Config:
     imap_mailbox: str
     openai_api_key: str
     openai_model: str
+    openai_base_url: str | None
+    # CalDAV — required only when ICS attachments are processed
+    caldav_url: str | None
+    caldav_user: str | None
+    caldav_pass: str | None
+    caldav_calendar: str | None  # calendar display-name; None → use first one
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -40,6 +63,11 @@ class Config:
             imap_mailbox=os.environ.get("IMAP_MAILBOX", "INBOX"),
             openai_api_key=os.environ["OPENAI_API_KEY"],
             openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+            openai_base_url=os.environ.get("OPENAI_BASE_URL"),
+            caldav_url=os.environ.get("CALDAV_URL"),
+            caldav_user=os.environ.get("CALDAV_USER"),
+            caldav_pass=os.environ.get("CALDAV_PASS"),
+            caldav_calendar=os.environ.get("CALDAV_CALENDAR"),
         )
 
 
@@ -47,9 +75,48 @@ class Config:
 # IMAP helpers
 # ---------------------------------------------------------------------------
 
+class _ProxiedIMAP4SSL(imaplib.IMAP4_SSL):
+    """IMAP4_SSL that tunnels through a SOCKS5 proxy."""
+
+    def __init__(self, host, port, proxy_addr, proxy_port, rdns=True, **kwargs):
+        self._proxy_addr = proxy_addr
+        self._proxy_port = proxy_port
+        self._rdns = rdns
+        super().__init__(host, port, **kwargs)
+
+    def _create_socket(self, timeout):
+        sock = socks.create_connection(
+            (self.host, self.port),
+            proxy_type=socks.SOCKS5,
+            proxy_addr=self._proxy_addr,
+            proxy_port=self._proxy_port,
+            proxy_rdns=self._rdns,
+        )
+        if timeout is not None:
+            sock.settimeout(timeout)
+        return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+
+
 def connect(cfg: Config) -> imaplib.IMAP4_SSL:
     log.info("Connecting to %s:%s as %s", cfg.imap_host, cfg.imap_port, cfg.imap_user)
-    conn = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
+
+    proxy_url = os.environ.get("ALL_PROXY") or os.environ.get("all_proxy")
+    if proxy_url:
+        parsed = urlparse(proxy_url)
+        if parsed.scheme in ("socks5", "socks5h"):
+            rdns = parsed.scheme == "socks5h"
+            log.info("Using SOCKS5 proxy %s:%s", parsed.hostname, parsed.port)
+            conn = _ProxiedIMAP4SSL(
+                cfg.imap_host, cfg.imap_port,
+                proxy_addr=parsed.hostname,
+                proxy_port=parsed.port or 1080,
+                rdns=rdns,
+            )
+        else:
+            conn = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
+    else:
+        conn = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
+
     conn.login(cfg.imap_user, cfg.imap_pass)
     conn.select(cfg.imap_mailbox)
     return conn
@@ -96,17 +163,98 @@ def extract_text(msg: Message) -> str:
     return ""
 
 
+def extract_ics_attachment(msg: Message) -> bytes | None:
+    """Return the raw ICS data if the message contains a .ics attachment, else None."""
+    for part in msg.walk():
+        content_type = part.get_content_type()
+        filename = part.get_filename() or ""
+        if content_type == "text/calendar" or filename.lower().endswith(".ics"):
+            payload = part.get_payload(decode=True)
+            if payload:
+                return payload
+    return None
+
+
 # ---------------------------------------------------------------------------
-# LLM action — replace the body of this function with your real logic
+# CalDAV helpers
 # ---------------------------------------------------------------------------
 
-def llm_action(client: OpenAI, cfg: Config, subject: str, sender: str, body: str) -> str:
-    """
-    Stub: send the email to the LLM and return its response.
+def _caldav_calendar(cfg: Config) -> caldav.Calendar:
+    """Connect to CalDAV and return the target calendar."""
+    if not cfg.caldav_url or not cfg.caldav_user or not cfg.caldav_pass:
+        raise RuntimeError(
+            "CALDAV_URL, CALDAV_USER, and CALDAV_PASS must be set to handle ICS attachments"
+        )
+    client = caldav.DAVClient(
+        url=cfg.caldav_url,
+        username=cfg.caldav_user,
+        password=cfg.caldav_pass,
+    )
+    principal = client.principal()
+    calendars = principal.calendars()
+    if not calendars:
+        raise RuntimeError("No calendars found on CalDAV server")
 
-    Replace or extend this to do whatever the agent should actually do —
-    e.g. summarise, classify, draft a reply, trigger a workflow, etc.
-    """
+    if cfg.caldav_calendar:
+        matches = [c for c in calendars if c.name == cfg.caldav_calendar]
+        if not matches:
+            available = [c.name for c in calendars]
+            raise RuntimeError(
+                f"Calendar {cfg.caldav_calendar!r} not found; available: {available}"
+            )
+        return matches[0]
+
+    return calendars[0]
+
+
+def ensure_caldav_event(cfg: Config, ics_data: bytes) -> None:
+    """Ensure the event in *ics_data* exists on the CalDAV server."""
+    cal = Calendar.from_ical(ics_data)
+    uid = None
+    summary = None
+    for component in cal.walk():
+        if component.name == "VEVENT":
+            uid = str(component.get("UID", ""))
+            summary = str(component.get("SUMMARY", ""))
+            break
+
+    if not uid:
+        raise ValueError("ICS data contains no VEVENT with a UID")
+
+    calendar = _caldav_calendar(cfg)
+
+    try:
+        calendar.event_by_uid(uid)
+        log.info("Event already present on CalDAV server: uid=%s summary=%r", uid, summary)
+    except caldav_error.NotFoundError:
+        calendar.add_event(ics_data.decode())
+        log.info("Added event to CalDAV server: uid=%s summary=%r", uid, summary)
+
+
+# ---------------------------------------------------------------------------
+# Mode handlers
+# Each handler receives (cfg, openai_client, msg) and returns True if it
+# handled the message (stopping the pipeline) or False to pass it on.
+# ---------------------------------------------------------------------------
+
+Handler = Callable[[Config, OpenAI, Message], bool]
+
+
+def handle_ics(cfg: Config, _client: OpenAI, msg: Message) -> bool:
+    """Sync a .ics attachment to the CalDAV server."""
+    ics_data = extract_ics_attachment(msg)
+    if ics_data is None:
+        return False
+    ensure_caldav_event(cfg, ics_data)
+    return True
+
+
+def handle_llm_fallback(cfg: Config, client: OpenAI, msg: Message) -> bool:
+    """Generic fallback: send the email to the LLM for summarisation/classification."""
+    subject = msg.get("Subject", "(no subject)")
+    sender = msg.get("From", "(unknown sender)")
+    body = extract_text(msg)
+
     prompt = (
         f"You are an email assistant.\n\n"
         f"From: {sender}\n"
@@ -124,7 +272,13 @@ def llm_action(client: OpenAI, cfg: Config, subject: str, sender: str, body: str
 
     result = response.choices[0].message.content
     log.info("LLM response: %s", result[:120])
-    return result
+    return True
+
+
+HANDLERS: list[Handler] = [
+    handle_ics,
+    handle_llm_fallback,
+]
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +289,7 @@ def run(cfg: Config | None = None) -> None:
     if cfg is None:
         cfg = Config.from_env()
 
-    client = OpenAI(api_key=cfg.openai_api_key)
+    client = OpenAI(api_key=cfg.openai_api_key, base_url=cfg.openai_base_url)
     conn = connect(cfg)
 
     try:
@@ -145,17 +299,24 @@ def run(cfg: Config | None = None) -> None:
             msg = fetch_message(conn, msg_id)
             subject = msg.get("Subject", "(no subject)")
             sender = msg.get("From", "(unknown sender)")
-            body = extract_text(msg)
-
             log.info("Processing: [%s] from %s", subject, sender)
 
-            try:
-                llm_action(client, cfg, subject, sender, body)
-            except Exception:
-                log.exception("LLM action failed for message %s — skipping, will stay unread", msg_id.decode())
-                continue
+            handled = False
+            for handler in HANDLERS:
+                try:
+                    if handler(cfg, client, msg):
+                        handled = True
+                        break
+                except Exception:
+                    log.exception(
+                        "Handler %s failed for message %s — skipping, will stay unread",
+                        handler.__name__,
+                        msg_id.decode(),
+                    )
+                    break
 
-            mark_as_read(conn, msg_id)
+            if handled:
+                mark_as_read(conn, msg_id)
 
     finally:
         conn.close()
