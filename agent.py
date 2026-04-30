@@ -365,68 +365,84 @@ _CREATE_EVENT_TOOL = {
 
 
 def handle_text_event(cfg: Config, client: OpenAI, msg: Message) -> bool:
-    """Extract a calendar event from a plain-text email using LLM tool calling.
+    """Extract calendar events from a plain-text email using LLM tool calling.
 
-    Offers the model a single 'create_calendar_event' tool.  If the model
-    decides the email describes a schedulable event it calls the tool and we
-    create the CalDAV entry.  If it does not call the tool this handler returns
-    False so the fallback can run.
+    Runs a multi-turn tool-call loop so the model can create every event
+    mentioned in the email (not just the first one).  Returns False only when
+    the model makes no tool calls at all, so the fallback handler can run.
     """
     subject = msg.get("Subject", "(no subject)")
     sender = msg.get("From", "(unknown sender)")
     body = extract_text(msg)
 
-    response = client.chat.completions.create(
-        model=cfg.openai_model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are an assistant that creates calendar events from emails. "
-                    "If the email describes a specific schedulable event (flight, hotel, "
-                    "appointment, meeting, reservation, etc.) call create_calendar_event. "
-                    f"The user's home timezone is {cfg.home_timezone!r} — use it whenever "
-                    "the email gives no location or timezone hint. "
-                    "IMPORTANT: copy times EXACTLY as they appear in the email. "
-                    "NEVER convert or adjust times between timezones — that is handled "
-                    "separately. Always use IANA timezone names (e.g. 'Europe/Berlin'), "
-                    "never numeric offsets. "
-                    "For flights: start_timezone is the departure city's timezone, "
-                    "end_timezone is the arrival city's timezone. "
-                    "For hotel bookings: if check-in or check-out is given as a time range "
-                    "(e.g. 'check-in from 14:00', 'check-out by 12:00', 'check-in 14:00–20:00'), "
-                    "use the EARLIEST possible check-in time and the LATEST possible check-out time. "
-                    "If the email does not describe a specific schedulable event, do not call the tool."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"From: {sender}\nSubject: {subject}\n\n{body.strip()}",
-            },
-        ],
-        tools=[_CREATE_EVENT_TOOL],
-        tool_choice="auto",
-    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an assistant that creates calendar events from emails. "
+                "If the email describes one or more specific schedulable events (flights, hotel "
+                "bookings, appointments, meetings, reservations, etc.) call "
+                "create_calendar_event for EACH one. "
+                f"The user's home timezone is {cfg.home_timezone!r} — use it whenever "
+                "the email gives no location or timezone hint. "
+                "IMPORTANT: copy times EXACTLY as they appear in the email. "
+                "NEVER convert or adjust times between timezones — that is handled "
+                "separately. Always use IANA timezone names (e.g. 'Europe/Berlin'), "
+                "never numeric offsets. "
+                "For flights: start_timezone is the departure city's timezone, "
+                "end_timezone is the arrival city's timezone. "
+                "For hotel bookings: if check-in or check-out is given as a time range "
+                "(e.g. 'check-in from 14:00', 'check-out by 12:00', 'check-in 14:00–20:00'), "
+                "use the EARLIEST possible check-in time and the LATEST possible check-out time. "
+                "If the email does not describe any specific schedulable event, do not call the tool."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"From: {sender}\nSubject: {subject}\n\n{body.strip()}",
+        },
+    ]
 
-    choice = response.choices[0]
-    if choice.finish_reason != "tool_calls" or not choice.message.tool_calls:
-        return False
+    any_created = False
 
-    for tool_call in choice.message.tool_calls:
-        if tool_call.function.name == "create_calendar_event":
-            args = json.loads(tool_call.function.arguments)
-            _add_caldav_event(
-                cfg,
-                summary=args["summary"],
-                start=args["start"],
-                start_timezone=args.get("start_timezone") or cfg.home_timezone,
-                end=args["end"],
-                end_timezone=args.get("end_timezone") or cfg.home_timezone,
-                location=args.get("location", ""),
-                description=args.get("description", ""),
-            )
+    while True:
+        response = client.chat.completions.create(
+            model=cfg.openai_model,
+            messages=messages,
+            tools=[_CREATE_EVENT_TOOL],
+            tool_choice="auto",
+        )
 
-    return True
+        choice = response.choices[0]
+        if choice.finish_reason != "tool_calls" or not choice.message.tool_calls:
+            break
+
+        # Append assistant message with tool calls so the conversation stays valid.
+        messages.append(choice.message)
+
+        for tool_call in choice.message.tool_calls:
+            if tool_call.function.name == "create_calendar_event":
+                args = json.loads(tool_call.function.arguments)
+                _add_caldav_event(
+                    cfg,
+                    summary=args["summary"],
+                    start=args["start"],
+                    start_timezone=args.get("start_timezone") or cfg.home_timezone,
+                    end=args["end"],
+                    end_timezone=args.get("end_timezone") or cfg.home_timezone,
+                    location=args.get("location", ""),
+                    description=args.get("description", ""),
+                )
+                any_created = True
+
+            # Return a tool result so the model can continue.
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": "ok",
+            })
+
+    return any_created
 
 
 def handle_llm_fallback(cfg: Config, client: OpenAI, msg: Message) -> bool:
